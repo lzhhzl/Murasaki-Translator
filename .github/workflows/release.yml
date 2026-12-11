@@ -46,6 +46,10 @@ jobs:
         env:
           CUDA_VER: ${{ matrix.cuda.ver }}
         run: |
+          # 默认的 Continue 会让打包出残包也能通过, 调整为任何一步失败都要让流水线变红
+          $ErrorActionPreference = 'Stop'
+          # 关闭进度条：几百 MB 的下载在 CI 里渲染进度会明显拖慢速度、刷屏日志
+          $ProgressPreference = 'SilentlyContinue'
           $base = "https://github.com/ggml-org/llama.cpp/releases/download/${{ env.LLAMA_CPP_VERSION }}"
           $asset = "llama-${{ env.LLAMA_CPP_VERSION }}-bin-win-cuda-$env:CUDA_VER-x64.zip"
           $url = "$base/$asset"
@@ -66,11 +70,43 @@ jobs:
           Write-Host "Downloading cuBLAS and CUDA Runtime DLLs: $base/$cudartAsset"
           Invoke-WebRequest -Uri "$base/$cudartAsset" -OutFile cudart-llama.zip
           Expand-Archive -Path cudart-llama.zip -DestinationPath cudart-temp -Force
-          $dllDir = Get-ChildItem cudart-temp -Directory | Where-Object { $_.Name -like "cudart-llama-bin-*" } | Select-Object -First 1
-          Copy-Item "$($dllDir.FullName)/*.dll" -Destination middleware/bin/win-cuda/ -Force
+          # [修复] 该压缩包里的 DLL 直接在根目录，并不存在 cudart-llama-bin-* 子目录
+          # 旧版本使用子目录名拼路径, 匹配不到时 Copy-Item 收到 "/*.dll" 这种不存在的通配会静默无报错
+          # 于是发布的 win-cuda 目录缺 cuBLAS, CUDA 后端永远加载不起来
+          $cudartDlls = @(Get-ChildItem cudart-temp -Recurse -File -Filter '*.dll')
+          if ($cudartDlls.Count -eq 0) {
+            throw "cudart 包内未找到任何 DLL：$cudartAsset"
+          }
+          foreach ($dll in $cudartDlls) {
+            Copy-Item $dll.FullName -Destination middleware/bin/win-cuda/ -Force
+          }
           Remove-Item cudart-temp -Recurse -Force
+          Write-Host ("Copied {0} CUDA runtime DLL(s): {1}" -f $cudartDlls.Count, (($cudartDlls | ForEach-Object { $_.Name }) -join ', '))
           
           Get-ChildItem middleware/bin/win-cuda
+
+      - name: Verify bundled CUDA runtime
+        shell: pwsh
+        env:
+          CUDA_VER: ${{ matrix.cuda.ver }}
+        run: |
+          # CI runner没有 NVIDIA 显卡, 无法真正初始化 CUDA
+          # 这里兜底检查运行库是否齐全, 防止再次发布缺少关键dll只能跑CPU的 win-cuda 包。
+          $ErrorActionPreference = 'Stop'
+          $major = ($env:CUDA_VER -split '\.')[0]
+          $bin = 'middleware/bin/win-cuda'
+          $required = @(
+            "cublas64_$major.dll",
+            "cublasLt64_$major.dll",
+            "cudart64_$major.dll"
+          )
+          foreach ($name in $required) {
+            $path = Join-Path $bin $name
+            if (-not (Test-Path $path)) { throw "缺少 CUDA 运行库: $path" }
+            $size = (Get-Item $path).Length
+            if ($size -lt 100KB) { throw "CUDA 运行库体积异常: $path ($size bytes)" }
+            Write-Host ("OK  {0}  {1:N1} MB" -f $name, ($size / 1MB))
+          }
 
       - name: Setup Embedded Python
         shell: pwsh
@@ -115,16 +151,43 @@ jobs:
         env:
           CUDA_TAG: ${{ matrix.cuda.tag }}
         run: |
+          $ErrorActionPreference = 'Stop'
           # Rename output zip
           Get-ChildItem GUI/dist/*.zip | ForEach-Object {
             $newName = "Murasaki-Translator-${{ github.ref_name }}-win-cuda-$env:CUDA_TAG-x64.zip"
             Rename-Item $_.FullName -NewName $newName
           }
+          if (-not (Get-ChildItem GUI/dist/*-cuda-$env:CUDA_TAG-x64.zip -ErrorAction SilentlyContinue)) {
+            throw "重命名后的产物不存在: *-cuda-$env:CUDA_TAG-x64.zip"
+          }
+
+      - name: Verify packaged CUDA runtime
+        shell: pwsh
+        env:
+          CUDA_VER: ${{ matrix.cuda.ver }}
+        run: |
+          # 前面检查的是仓库里的 bin/win-cuda, 这里检查“用户真正下载到的 zip”
+          # 因为 electron-builder 的 files/extraResources 过滤同样可能把 DLL 丢掉。
+          $ErrorActionPreference = 'Stop'
+          $zip = Get-ChildItem GUI/dist/*.zip | Select-Object -First 1
+          if (-not $zip) { throw '未找到打包产物 zip' }
+          $entries = & tar.exe -tf $zip.FullName
+          if ($LASTEXITCODE -ne 0) { throw "无法读取打包产物: $($zip.Name)" }
+          $major = ($env:CUDA_VER -split '\.')[0]
+          foreach ($name in @("cublas64_$major.dll", "cublasLt64_$major.dll", "cudart64_$major.dll")) {
+            if (-not ($entries -match "bin/win-cuda/$name")) {
+              throw "最终 win-cuda-build zip 中缺少 $name: $($zip.Name)"
+            }
+            Write-Host "OK  $name"
+          }
+          Write-Host "Packaged CUDA runtime verified: $($zip.Name)"
+
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Murasaki-win-cuda-${{ matrix.cuda.tag }}-x64
           path: GUI/dist/*-cuda-${{ matrix.cuda.tag }}-x64.zip
+          if-no-files-found: error
           retention-days: 7
 
   # ============================================
