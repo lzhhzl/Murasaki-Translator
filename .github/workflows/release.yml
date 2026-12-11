@@ -176,7 +176,7 @@ jobs:
           $major = ($env:CUDA_VER -split '\.')[0]
           foreach ($name in @("cublas64_$major.dll", "cublasLt64_$major.dll", "cudart64_$major.dll")) {
             if (-not ($entries -match "bin/win-cuda/$name")) {
-              throw "最终 win-cuda-build zip 中缺少 $name: $($zip.Name)"
+              throw "最终 win-cuda-build zip 中缺少 ${name}: $($zip.Name)"
             }
             Write-Host "OK  $name"
           }
