@@ -156,6 +156,64 @@ def run_command(cmd: List[str], timeout: int = 10) -> Tuple[bool, str]:
     except Exception as e:
         return False, str(e)
 
+# ---------------------------------------------------------------------------
+# llama.cpp 后端定位（供 CUDAChecker 与 LlamaBackendChecker 共用）
+# ---------------------------------------------------------------------------
+def detect_backend_subdir(platform_name: Optional[str] = None) -> str:
+    """根据平台和 GPU 返回 llama.cpp 二进制子目录名。"""
+    platform_name = platform_name or platform.system()
+    if platform_name == 'Windows':
+        # 检查是否有 NVIDIA GPU
+        has_nvidia = False
+        for cmd in ['nvidia-smi', 'C:\\Windows\\System32\\nvidia-smi.exe']:
+            success, _ = run_command([cmd, '--query-gpu=name', '--format=csv,noheader'], timeout=3)
+            if success:
+                has_nvidia = True
+                break
+        return 'win-cuda' if has_nvidia else 'win-vulkan'
+    if platform_name == 'Darwin':
+        return 'darwin-metal' if platform.machine() == 'arm64' else 'darwin-x64'
+    # Linux
+    success, _ = run_command(['nvidia-smi', '--query-gpu=name', '--format=csv,noheader'], timeout=3)
+    return 'linux-cuda' if success else 'linux-vulkan'
+
+def find_llama_server(platform_name: Optional[str] = None) -> Optional[str]:
+    """在 middleware 目录下定位 llama-server 可执行文件（复用 platform.ts 逻辑，新结构优先，兼容旧结构）"""
+    middleware_dir = Path(__file__).parent
+    platform_name = platform_name or platform.system()
+    binary_name = 'llama-server.exe' if platform_name == 'Windows' else 'llama-server'
+
+    # 1. 新标准结构: middleware/bin/{platform}/llama-server[.exe]
+    subdir = detect_backend_subdir(platform_name)
+    new_path = middleware_dir / 'bin' / subdir / binary_name
+    if new_path.exists():
+        return str(new_path)
+
+    # 2. 尝试旧结构: middleware/llama-*-bin-*/llama-server
+    for item in middleware_dir.iterdir():
+        if item.is_dir() and 'llama' in item.name.lower() and 'bin' in item.name.lower():
+            candidate = item / binary_name
+            if candidate.exists():
+                print_info(f"找到旧结构的 llama-server: {candidate}")
+                return str(candidate)
+
+    # 3. 回退：兜底递归深度搜索整个 middleware 目录（兼容性检查，最多3层）
+    # 新标准结构: middleware/bin/{platform}/llama-server.exe (depth=2)
+    # 旧结构: middleware/llama-bin/bin/llama-server.exe (depth=3)
+    # [性能优化] 使用 rglob 而非 glob('**/*')，减少目录遍历开销
+    print_info(f"递归搜索 {binary_name}（最多3层）...")
+    for item in middleware_dir.rglob(binary_name):
+        # 限制深度：检查路径深度，避免扫描深层目录
+        # parts 包含文件名，所以深度限制需要 +1
+        depth = len(item.relative_to(middleware_dir).parts)
+        if depth > 3:  # 允许最多3层目录（如 middleware/llama-bin/bin/llama-server.exe）
+            continue
+        if item.is_file():
+            print_info(f"通过递归搜索找到 llama-server: {item}")
+            return str(item)
+
+    return None
+
 class ComponentChecker:
     """组件检查基类"""
     
@@ -421,8 +479,9 @@ class CUDAChecker(ComponentChecker):
                     self.driver = parts[1]
                     self.vram = parts[2]
                     self.status = 'ok'
-                    print_success(f"CUDA加速就绪: {self.gpu}")
+                    print_success(f"检测到 NVIDIA GPU: {self.gpu}")
                     print_info(f"  └─ 硬件规格: 显存 {self.vram}MB | 驱动版本 {self.driver}")
+                    self._verify_backend()
                     return
 
         # 未检测到 GPU
@@ -430,6 +489,68 @@ class CUDAChecker(ComponentChecker):
         self.issues.append("NVIDIA GPU 未检测到或驱动未安装")
         self.fixes.append("安装 NVIDIA 驱动: https://www.nvidia.com/Download/index.aspx")
         print_warning("未检测到 NVIDIA GPU（将使用 Vulkan/CPU 模式）")
+
+    def _verify_backend(self) -> None:
+        """确认 llama-server 真的能加载 CUDA 后端:
+
+        只跑 nvidia-smi 只能证明“有卡有驱动”，不能证明 GPU 加速可用
+        若 build 过程中漏带 cuBLAS 运行库，ggml 会静默加载失败（不打印任何错误）
+        并回退 CPU，nvidia-smi 却一切正常
+        """
+        server_path = find_llama_server(self.platform)
+        if not server_path:
+            print_info("  └─ 未找到 llama-server，跳过 GPU 后端验证")
+            return
+
+        # 报告里记录实际检查的是哪个二进制
+        self.path = server_path
+
+        # 缺 cuBLAS 等 CUDA 运行库时，ggml 会在加载后端时静默失败（不打印错误）
+        # 并回退 CPU，nvidia-smi 依然显示显卡和驱动正常
+        # 判断 GPU 后端能否真正加载的唯一可靠方式：
+        # 运行 llama-server --list-devices，能列出 CUDA 设备才说明后端真正加载
+        kwargs = {}
+        if platform.system() == 'Windows':
+            kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        try:
+            result = subprocess.run(
+                [server_path, '--list-devices'],
+                cwd=str(Path(server_path).resolve().parent),
+                capture_output=True,
+                text=True,
+                timeout=20,
+                encoding='utf-8',
+                errors='replace',
+                **kwargs
+            )
+        except Exception as e:
+            # 探测失败（二进制不可执行、超时等）不等于 CUDA 不可用，跳过验证并输出错误描述
+            print_info(f"  └─ 无法运行 llama-server --list-devices，跳过 GPU 后端验证: {e}")
+            return
+
+        output = ((result.stdout or '') + (result.stderr or '')).strip()
+        if result.returncode != 0:
+            print_info(f"  └─ llama-server --list-devices 执行失败(returncode={result.returncode})，跳过 GPU 后端验证: {output[:200]} ...")
+            return
+        if not output:
+            print_info("  └─ llama-server --list-devices 无输出，跳过 GPU 后端验证")
+            return
+
+        match = re.search(r'\bCUDA\d+\b', output, re.IGNORECASE)
+        if match:
+            device = match.group(0).upper()
+            print_success(f"  └─ CUDA 后端已加载: {device}")
+            return
+
+        self.status = 'warning'
+        self.issues.append(
+            "CUDA 后端未生效：llama-server 找不到 CUDA 设备（通常是 win-cuda 目录缺少 cuBLAS/CUDA 运行库）"
+        )
+        self.fixes.append(
+            "补齐 cublas64_*.dll / cublasLt64_*.dll / cudart64_*.dll 到 middleware/bin/win-cuda，或重新下载完整环境包"
+        )
+        print_warning("CUDA 后端未生效：llama-server 未能加载 CUDA 设备")
+        print_info(f"  └─ --list-devices 输出: {output[:200]} ...")
 
 class VulkanChecker(ComponentChecker):
     """Vulkan 环境检查器"""
@@ -570,58 +691,12 @@ class LlamaBackendChecker(ComponentChecker):
     
     def _get_subdir(self) -> str:
         """根据平台和 GPU 返回二进制子目录名"""
-        if self.platform == 'Windows':
-            # 检查是否有 NVIDIA GPU
-            has_nvidia = False
-            for cmd in ['nvidia-smi', 'C:\\Windows\\System32\\nvidia-smi.exe']:
-                success, _ = run_command([cmd, '--query-gpu=name', '--format=csv,noheader'], timeout=3)
-                if success:
-                    has_nvidia = True
-                    break
-            return 'win-cuda' if has_nvidia else 'win-vulkan'
-        elif self.platform == 'Darwin':
-            import platform as plat
-            return 'darwin-metal' if plat.machine() == 'arm64' else 'darwin-x64'
-        else:  # Linux
-            success, _ = run_command(['nvidia-smi', '--query-gpu=name', '--format=csv,noheader'], timeout=3)
-            return 'linux-cuda' if success else 'linux-vulkan'
-    
+        return detect_backend_subdir(self.platform)
+
     def _find_llama_server(self) -> Optional[str]:
         """查找 llama-server 可执行文件（复用 platform.ts 逻辑）"""
-        middleware_dir = Path(__file__).parent
-        binary_name = 'llama-server.exe' if self.platform == 'Windows' else 'llama-server'
+        return find_llama_server(self.platform)
 
-        # 1. 尝试新的 bin/{platform}/ 目录（Release 环境优先）
-        subdir = self._get_subdir()
-        new_path = middleware_dir / 'bin' / subdir / binary_name
-        if new_path.exists():
-            return str(new_path)
-
-        # 2. 尝试旧结构：扫描 middleware 目录下的旧目录（llama-*-bin-* 或 llama-*-bin）
-        for item in middleware_dir.iterdir():
-            if item.is_dir() and 'llama' in item.name.lower() and 'bin' in item.name.lower():
-                candidate = item / binary_name
-                if candidate.exists():
-                    print_info(f"找到旧结构的 llama-server: {candidate}")
-                    return str(candidate)
-
-        # 3. 回退：限制递归深度搜索整个 middleware 目录（兼容性检查，最多3层）
-        # 新标准结构: middleware/bin/{platform}/llama-server.exe (depth=2)
-        # 旧结构: middleware/llama-bin/bin/llama-server.exe (depth=3)
-        # [性能优化] 使用 rglob 而非 glob('**/*')，减少目录遍历开销
-        print_info(f"递归搜索 {binary_name}（最多3层）...")
-        for item in middleware_dir.rglob(binary_name):
-            # 限制深度：检查路径深度，避免扫描深层目录
-            # parts 包含文件名，所以深度限制需要 +1
-            depth = len(item.relative_to(middleware_dir).parts)
-            if depth > 3:  # 允许最多3层目录（如 middleware/llama-bin/bin/llama-server.exe）
-                continue
-            if item.is_file():
-                print_info(f"通过递归搜索找到 llama-server: {item}")
-                return str(item)
-
-        return None
-    
     def check(self) -> None:
         """检查 Llama 后端状态"""
         print_info("检查 Llama 后端...")

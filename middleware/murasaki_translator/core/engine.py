@@ -8,6 +8,7 @@ import subprocess
 import requests
 import atexit
 import threading
+import re
 from typing import List, Dict, Optional, Callable
 
 logger = logging.getLogger(__name__)
@@ -137,6 +138,53 @@ class InferenceEngine:
 
         atexit.register(self.stop_server)
         self._wait_for_ready()
+        # 仅做诊断：确认 GPU 后端是否真的加载
+        self._log_gpu_backend_status()
+        
+    def _log_gpu_backend_status(self):
+        """只记录日志：服务就绪后探测 GPU 后端是否真的加载，不改变启动/报错流程
+
+        ggml 的 CUDA 后端在运行库缺失时不会报错，只会静默改用 CPU
+        因此用 `llama-server --list-devices` 事后确认一次
+        """
+        if self.n_gpu_layers == 0:
+            return
+        kwargs = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            result = subprocess.run(
+                [self.server_path, "--list-devices"],
+                cwd=os.path.dirname(self.server_path) or None,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                encoding="utf-8",
+                errors="replace",
+                **kwargs,
+            )
+        except Exception as e:
+            logger.debug(f"[GPU] 无法运行 llama-server --list-devices: {e}")
+            return
+        output = ((result.stdout or "") + (result.stderr or "")).strip()
+        if result.returncode != 0:
+            logger.info(
+                f"[GPU] llama-server --list-devices 执行失败(returncode={result.returncode}), 跳过 GPU 环境状态检查: {output[:200]} ..."
+            )
+            return
+        if not output:
+            logger.info("[GPU] llama-server --list-devices 无输出, 跳过 GPU 环境状态检查")
+            return
+        match = re.search(r'\b(CUDA\d+|Vulkan\d+|Metal\d*|SYCL\d+|HIP\d+|ROCm\d*)\b', output, re.IGNORECASE)
+        if match:
+            device_line = next((line.strip() for line in output.splitlines() if match.group(1) in line), match.group(1))
+            logger.info(f"[GPU] 加速后端可用: {device_line}")
+            return
+        logger.warning(f"[GPU] 未检测到可用的 GPU 后端（n_gpu_layers={self.n_gpu_layers}），本次推理可能将完全使用 CPU。")
+        logger.warning(f"[GPU] --list-devices 输出: {output}")
+        logger.warning(
+            "[GPU] 常见原因: win-cuda 目录缺少 cublas64_*.dll / cublasLt64_*.dll / cudart64_*.dll、显卡驱动过旧，或选到了 CPU 版 llama-server。"
+        )
         
     def _wait_for_ready(self, timeout=180):
         logger.info("Waiting for server to be ready...")

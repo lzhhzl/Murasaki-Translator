@@ -896,28 +896,46 @@ def get_gpu_name():
     except Exception as e:
         return f"Unknown / CPU (Error: {str(e)})"
 
-def format_model_info(model_path: str):
-    filename = os.path.basename(model_path)
-    
-    # Custom Override for Murasaki model
-    display_name = filename
+# 从 GGUF 文件名解析 参数量 / 量化类型
+# 参数量: "14B" / "7b" / "3.5B"（前后不能紧贴字母数字，避免命中版本号）
+_PARAM_SIZE_RE = re.compile(r'(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*[bB](?![A-Za-z0-9])')
+# 量化类型: 由具体到宽泛排列
+_QUANT_TYPE_RE = re.compile(
+    r'(IQ\d+_[A-Z0-9_]+'          # IQ2_XXS / IQ3_M ...
+    r'|Q\d+_K_[A-Z]+'             # Q4_K_M / Q5_K_S
+    r'|Q\d+_K'                    # Q6_K
+    r'|Q\d+_\d+'                  # Q8_0 / Q4_0
+    r'|FP16|BF16|F16|F32)',
+    re.IGNORECASE,
+)
+
+
+def format_model_info(model_path: Optional[str]):
+    """从模型文件名解析展示名、参数量、量化类型。
+
+    旧实现把任何 Murasaki/ACGN 模型硬编码成 “Murasaki-8B-v0.1”
+    参数量只认 8b/72b、量化只认 q4_k_m/q8_0/fp16
+    导致 14B Q6_K 等其他模型在日志里显示成 “Murasaki-8B-v0.1 (Unknown, Unknown)”
+    排查 GPU/性能问题时极易误判
+    """
+    filename = os.path.basename(str(model_path or ""))
+
+    # 展示名 = 文件名（去掉 .gguf 后缀）
+    display_name = os.path.splitext(filename)[0] or "Unknown"
     params = "Unknown"
     quant = "Unknown"
-    
-    if "Murasaki" in filename or "ACGN" in filename or "Step150" in filename:
-        display_name = "Murasaki-8B-v0.1"
-    
+
     # Extract details from filename (standard GGUF naming convention: Name-Size-Quant.gguf)
-    lower_name = filename.lower()
-    
-    # Rough parsing
-    if "8b" in lower_name: params = "8B"
-    elif "72b" in lower_name: params = "72B"
-    
-    if "q4_k_m" in lower_name: quant = "Q4_K_M"
-    elif "q8_0" in lower_name: quant = "Q8_0"
-    elif "fp16" in lower_name: quant = "FP16"
-    
+    lower_name = display_name.lower()
+
+    size_match = _PARAM_SIZE_RE.search(lower_name)
+    if size_match:
+        params = f"{size_match.group(1)}B"
+
+    quant_match = _QUANT_TYPE_RE.search(lower_name)
+    if quant_match:
+        quant = quant_match.group(1).upper()
+
     return display_name, params, quant
 
 
