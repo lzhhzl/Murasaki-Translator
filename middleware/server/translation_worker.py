@@ -224,12 +224,17 @@ class TranslationWorker:
     3. 进程使用进程组，确保 cancel 时子进程一起销毁
     """
 
-    def __init__(self, model_path: Optional[str] = None, port: int = 8080):
+    def __init__(self, model_path: Optional[str] = None, port: int = 8080, rpc_servers: Optional[str] = None):
         self.model_path = model_path or os.environ.get("MURASAKI_DEFAULT_MODEL")
         self.server_process = None
         self.server_port = port
         self.server_host = "127.0.0.1"
         self.start_time = time.time()
+
+        # RPC 分布式算力：llama.cpp --rpc 参数 + 逗号分隔的 host:port 列表
+        # 可由 api_server 启动参数 --rpc 传入，透传给 llama-server 把 tensor 计算分发到远程节点
+        self.rpc_servers = rpc_servers or os.environ.get("MURASAKI_RPC_SERVERS", "").strip()
+
         self._lock = threading.Lock()
         self._server_ready = False
         self._server_log_handle = None
@@ -471,6 +476,11 @@ class TranslationWorker:
             cmd.extend(["-b", str(safe_batch), "-ub", str(safe_batch)])
         if seed is not None:
             cmd.extend(["-s", str(seed)])
+
+        # RPC 分布式算力：把 tensor 计算分发到远程 ggml-rpc-server 节点
+        if self.rpc_servers:
+            cmd.extend(["--rpc", self.rpc_servers])
+            logging.info(f"[RPC] Distributed inference enabled, rpc servers: {self.rpc_servers}")
 
         # 记录 llama-server 输出，便于远程/本机诊断
         log_path = Path(__file__).parent.parent / "llama-daemon.log"

@@ -1226,6 +1226,7 @@ def main():
     parser.add_argument("--kv-cache-type", help="Default KV cache type")
     parser.add_argument("--use-large-batch", action="store_true", help="Enable default large batch")
     parser.add_argument("--seed", type=int, help="Default seed")
+    parser.add_argument("--rpc", default="", help="Comma-separated RPC servers (host:port) for distributed inference")
     parser.add_argument("--reload", action="store_true", help="Enable auto-reload for development")
     
     args = parser.parse_args()
@@ -1249,6 +1250,10 @@ def main():
         os.environ["MURASAKI_DEFAULT_USE_LARGE_BATCH"] = "1"
     if args.seed is not None:
         os.environ["MURASAKI_DEFAULT_SEED"] = str(args.seed)
+
+    # RPC 分布式算力：透传给 TranslationWorker，最终传给 llama-server --rpc 参数
+    if args.rpc:
+        os.environ["MURASAKI_RPC_SERVERS"] = args.rpc
     
     env_api_key = os.environ.get("MURASAKI_API_KEY", "").strip()
     if args.api_key:

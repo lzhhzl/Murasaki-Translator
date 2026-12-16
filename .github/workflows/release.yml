@@ -9,20 +9,57 @@ on:
       version:
         description: 'Version to build (e.g., v1.4.1)'
         required: false
+      llama_version:
+        description: 'llama.cpp version (e.g. b12648, leave empty for latest)'
+        required: false
 
 permissions:
   contents: write
 
 env:
-  LLAMA_CPP_VERSION: "b12648"
   PYTHON_VERSION: "3.11.9"
   NODE_VERSION: "20"
 
 jobs:
   # ============================================
+  # Resolve latest llama.cpp release tag
+  # llama.cpp 的 release 目前均为 Pre-release，用 /releases/latest 会跳过它们
+  # 因此用 releases?per_page=1 取最新一条
+  # ============================================
+  resolve-llama-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.getver.outputs.version }}
+    steps:
+      - name: Get latest llama.cpp release tag
+        id: getver
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LLAMA_VERSION_INPUT: ${{ inputs.llama_version }}
+        run: |
+          if [[ -n "$LLAMA_VERSION_INPUT" ]]; then
+            TAG="$LLAMA_VERSION_INPUT"
+            echo "Using manually specified llama.cpp version: $TAG"
+          else
+            TAG=$(curl -fsSL \
+              -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=1" \
+              | jq -r '.[0].tag_name')
+            echo "Resolved latest llama.cpp release: $TAG"
+          fi
+          if [[ -z "$TAG" || "$TAG" == "null" ]]; then
+            echo "::error::Failed to resolve latest llama.cpp release tag"
+            exit 1
+          fi
+          echo "Resolved llama.cpp version: $TAG"
+          echo "version=$TAG" >> "$GITHUB_OUTPUT"
+
+  # ============================================
   # Windows CUDA Build (CUDA 12.4 + 13.5 via matrix)
   # ============================================
   build-win-cuda:
+    needs: resolve-llama-version
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -50,8 +87,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           # 关闭进度条：几百 MB 的下载在 CI 里渲染进度会明显拖慢速度、刷屏日志
           $ProgressPreference = 'SilentlyContinue'
-          $base = "https://github.com/ggml-org/llama.cpp/releases/download/${{ env.LLAMA_CPP_VERSION }}"
-          $asset = "llama-${{ env.LLAMA_CPP_VERSION }}-bin-win-cuda-$env:CUDA_VER-x64.zip"
+          $base = "https://github.com/ggml-org/llama.cpp/releases/download/${{ needs.resolve-llama-version.outputs.version }}"
+          $asset = "llama-${{ needs.resolve-llama-version.outputs.version }}-bin-win-cuda-$env:CUDA_VER-x64.zip"
           $url = "$base/$asset"
           Write-Host "Downloading: $url"
           Invoke-WebRequest -Uri $url -OutFile llama-cuda.zip
@@ -194,6 +231,7 @@ jobs:
   # Windows Vulkan Build
   # ============================================
   build-win-vulkan:
+    needs: resolve-llama-version
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -209,7 +247,7 @@ jobs:
       - name: Download llama.cpp Vulkan binaries
         shell: pwsh
         run: |
-          $url = "https://github.com/ggml-org/llama.cpp/releases/download/${{ env.LLAMA_CPP_VERSION }}/llama-${{ env.LLAMA_CPP_VERSION }}-bin-win-vulkan-x64.zip"
+          $url = "https://github.com/ggml-org/llama.cpp/releases/download/${{ needs.resolve-llama-version.outputs.version }}/llama-${{ needs.resolve-llama-version.outputs.version }}-bin-win-vulkan-x64.zip"
           Write-Host "Downloading: $url"
           Invoke-WebRequest -Uri $url -OutFile llama-vulkan.zip
           New-Item -ItemType Directory -Force -Path middleware/bin/win-vulkan
@@ -271,6 +309,7 @@ jobs:
   # macOS Build (Universal)
   # ============================================
   build-mac:
+    needs: resolve-llama-version
     runs-on: macos-latest # Apple Silicon runner（macos-14 镜像已退役）
     steps:
       - name: Checkout
@@ -286,7 +325,7 @@ jobs:
       - name: Download llama.cpp macOS binaries
         run: |
           # Metal (ARM64)
-          curl -L -o llama-metal.tar.gz "https://github.com/ggml-org/llama.cpp/releases/download/${{ env.LLAMA_CPP_VERSION }}/llama-${{ env.LLAMA_CPP_VERSION }}-bin-macos-arm64.tar.gz"
+          curl -L -o llama-metal.tar.gz "https://github.com/ggml-org/llama.cpp/releases/download/${{ needs.resolve-llama-version.outputs.version }}/llama-${{ needs.resolve-llama-version.outputs.version }}-bin-macos-arm64.tar.gz"
           mkdir -p middleware/bin/darwin-metal
           tar -xzf llama-metal.tar.gz -C middleware/bin/darwin-metal --strip-components=1 || tar -xzf llama-metal.tar.gz -C middleware/bin/darwin-metal
           
@@ -308,7 +347,7 @@ jobs:
           chmod +x middleware/bin/darwin-metal/llama-server 2>/dev/null || true
           
           # x64 (Intel)
-          curl -L -o llama-x64.tar.gz "https://github.com/ggml-org/llama.cpp/releases/download/${{ env.LLAMA_CPP_VERSION }}/llama-${{ env.LLAMA_CPP_VERSION }}-bin-macos-x64.tar.gz"
+          curl -L -o llama-x64.tar.gz "https://github.com/ggml-org/llama.cpp/releases/download/${{ needs.resolve-llama-version.outputs.version }}/llama-${{ needs.resolve-llama-version.outputs.version }}-bin-macos-x64.tar.gz"
           mkdir -p middleware/bin/darwin-x64
           tar -xzf llama-x64.tar.gz -C middleware/bin/darwin-x64 --strip-components=1 || tar -xzf llama-x64.tar.gz -C middleware/bin/darwin-x64
           
@@ -417,6 +456,7 @@ jobs:
   # Linux Build (GUI + CLI)
   # ============================================
   build-linux:
+    needs: resolve-llama-version
     runs-on: ubuntu-24.04 # ubuntu-22.04 镜像已进入退役流程
     steps:
       - name: Checkout
@@ -432,7 +472,7 @@ jobs:
       - name: Download llama.cpp Linux binaries
         run: |
           # Vulkan 版本 (AMD/Intel GPU)
-          curl -L -o llama-vulkan.tar.gz "https://github.com/ggml-org/llama.cpp/releases/download/${{ env.LLAMA_CPP_VERSION }}/llama-${{ env.LLAMA_CPP_VERSION }}-bin-ubuntu-vulkan-x64.tar.gz"
+          curl -L -o llama-vulkan.tar.gz "https://github.com/ggml-org/llama.cpp/releases/download/${{ needs.resolve-llama-version.outputs.version }}/llama-${{ needs.resolve-llama-version.outputs.version }}-bin-ubuntu-vulkan-x64.tar.gz"
           mkdir -p middleware/bin/linux-vulkan
           tar -xzf llama-vulkan.tar.gz -C middleware/bin/linux-vulkan --strip-components=1 || tar -xzf llama-vulkan.tar.gz -C middleware/bin/linux-vulkan
           
@@ -455,7 +495,7 @@ jobs:
           
           # CPU 版本 (Fallback / NVIDIA CUDA 用户需自行编译)
           # 注意：llama.cpp 官方不提供 Linux CUDA 预编译包
-          curl -L -o llama-cpu.tar.gz "https://github.com/ggml-org/llama.cpp/releases/download/${{ env.LLAMA_CPP_VERSION }}/llama-${{ env.LLAMA_CPP_VERSION }}-bin-ubuntu-x64.tar.gz"
+          curl -L -o llama-cpu.tar.gz "https://github.com/ggml-org/llama.cpp/releases/download/${{ needs.resolve-llama-version.outputs.version }}/llama-${{ needs.resolve-llama-version.outputs.version }}-bin-ubuntu-x64.tar.gz"
           mkdir -p middleware/bin/linux-cpu
           tar -xzf llama-cpu.tar.gz -C middleware/bin/linux-cpu --strip-components=1 || tar -xzf llama-cpu.tar.gz -C middleware/bin/linux-cpu
           
