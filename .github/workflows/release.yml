@@ -23,8 +23,8 @@ env:
 jobs:
   # ============================================
   # Resolve latest llama.cpp release tag
-  # llama.cpp 的 release 目前均为 Pre-release，用 /releases/latest 会跳过它们
-  # 因此用 releases?per_page=1 取最新一条
+  # 标记为 Latest 的正式版（vX.X.X）只存放一个 nightly-tag.txt
+  # 其内容指向带有预编译二进制的 Pre-release tag（如 b13368）
   # ============================================
   resolve-llama-version:
     runs-on: ubuntu-latest
@@ -41,15 +41,26 @@ jobs:
             TAG="$LLAMA_VERSION_INPUT"
             echo "Using manually specified llama.cpp version: $TAG"
           else
-            TAG=$(curl -fsSL \
-              -H "Authorization: Bearer $GITHUB_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=1" \
-              | jq -r '.[0].tag_name')
-            echo "Resolved latest llama.cpp release: $TAG"
+            API="https://api.github.com/repos/ggml-org/llama.cpp"
+            AUTH=(-H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json")
+
+            RELEASE_JSON=$(curl -fsSL "${AUTH[@]}" "$API/releases?per_page=1" | jq -c '.[0]')
+            RELEASE_TAG=$(jq -r '.tag_name' <<< "$RELEASE_JSON")
+            NIGHTLY_URL=$(jq -r '.assets[]? | select(.name == "nightly-tag.txt") | .url' <<< "$RELEASE_JSON")
+
+            if [[ -n "$NIGHTLY_URL" ]]; then
+              # 标记为 Latest 的正式版（如 v1.2.0）只存放一个 nightly-tag.txt，
+              # 其内容才是带有预编译二进制的 nightly 预发布 tag
+              TAG=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
+                -H "Accept: application/octet-stream" "$NIGHTLY_URL" | tr -d '[:space:]')
+              echo "Release $RELEASE_TAG is a nightly pointer -> $TAG"
+            else
+              TAG="$RELEASE_TAG"
+              echo "Resolved latest llama.cpp release: $TAG"
+            fi
           fi
-          if [[ -z "$TAG" || "$TAG" == "null" ]]; then
-            echo "::error::Failed to resolve latest llama.cpp release tag"
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Failed to resolve a valid llama.cpp release tag (got: '$TAG')"
             exit 1
           fi
           echo "Resolved llama.cpp version: $TAG"
