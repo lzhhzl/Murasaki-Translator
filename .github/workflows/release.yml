@@ -18,6 +18,8 @@ permissions:
 
 env:
   PYTHON_VERSION: "3.11.9"
+  # 上游最后一个提供 macOS x64 预编译包的 llama.cpp 版本
+  LLAMA_MACOS_X64_FALLBACK: "b13171"
   NODE_VERSION: "20"
 
 jobs:
@@ -358,7 +360,23 @@ jobs:
           chmod +x middleware/bin/darwin-metal/llama-server 2>/dev/null || true
           
           # x64 (Intel)
-          curl -L -o llama-x64.tar.gz "https://github.com/ggml-org/llama.cpp/releases/download/${{ needs.resolve-llama-version.outputs.version }}/llama-${{ needs.resolve-llama-version.outputs.version }}-bin-macos-x64.tar.gz"
+          # 目前llama-cpp上游已不再为每个Release发布 macOS x64 包：
+          # 当前Release没有时，将回退到最后一个带 x64 包的release tag
+          LLAMA_VERSION="${{ needs.resolve-llama-version.outputs.version }}"
+          X64_VERSION=""
+          for candidate in "$LLAMA_VERSION" "$LLAMA_MACOS_X64_FALLBACK"; do
+            asset="https://github.com/ggml-org/llama.cpp/releases/download/$candidate/llama-$candidate-bin-macos-x64.tar.gz"
+            if curl -fL -o llama-x64.tar.gz "$asset"; then
+              X64_VERSION="$candidate"
+              break
+            fi
+            echo "No macOS x64 build for llama.cpp $candidate"
+          done
+          if [[ -z "$X64_VERSION" ]]; then
+            echo "::error::No macOS x64 llama.cpp build found for $LLAMA_VERSION or $LLAMA_MACOS_X64_FALLBACK"
+            exit 1
+          fi
+          echo "Using macOS x64 llama.cpp release version tag: $X64_VERSION"
           mkdir -p middleware/bin/darwin-x64
           tar -xzf llama-x64.tar.gz -C middleware/bin/darwin-x64 --strip-components=1 || tar -xzf llama-x64.tar.gz -C middleware/bin/darwin-x64
           
